@@ -9,7 +9,7 @@ chat_mod_ui(
   id,
   ...,
   client = deprecated(),
-  messages = NULL,
+  messages = deprecated(),
   allow_attachments = TRUE
 )
 
@@ -29,8 +29,8 @@ chat_mod_server(
 
 \item{client}{Deprecated. The client state is now managed by \code{\link[=chat_server]{chat_server()}}.}
 
-\item{messages}{Initial messages shown in the chat, used only when \code{client}
-doesn't already contain turns. Passed to \code{messages} in \code{\link[=chat_ui]{chat_ui()}}.}
+\item{messages}{\ifelse{html}{\href{https://lifecycle.r-lib.org/articles/stages.html#deprecated}{\figure{lifecycle-deprecated.svg}{options: alt='[Deprecated]'}}}{\strong{[Deprecated]}} Removed; supplying \code{messages} is an error. Use \code{greeting}
+for a startup message, or \code{\link[=chat_append]{chat_append()}} to add messages from the server.}
 
 \item{allow_attachments}{Controls the file-attachment affordance (an attach
 button, plus clipboard paste and drag-and-drop) in the chat input. \code{NULL}
@@ -41,13 +41,10 @@ JSON, and source files), \code{FALSE} to disable, or a character vector of MIME
 types to restrict what is accepted (each must be one of the supported
 types).
 
-The shape of \verb{input$<id>_user_input} is determined by this argument, so it
-is predictable for a given app. When attachments are disabled (the
-default), it is the typed text as a character string, exactly as before.
-When attachments are enabled, it is always a list of ellmer
-\link[ellmer:Content]{ellmer::Content} objects (the typed text, if any, followed by one content
-object per attachment) - a list even when no files were attached. Splice
-the list into a chat method's \code{...} with \verb{!!!}, e.g.
+\verb{input$<id>_user_input} is always a list of ellmer \link[ellmer:Content]{ellmer::Content}
+objects: the typed text (when not empty) followed by one content per
+attachment, whatever this argument is set to - a list even when no files
+were attached. Splice it into a chat method's \code{...} with \verb{!!!}, e.g.
 \verb{client$stream_async(!!!input$<id>_user_input)}. (No \code{\link[rlang:inject]{rlang::inject()}} is
 needed: ellmer's chat methods collect \code{...} with dynamic dots.)
 
@@ -58,6 +55,12 @@ would push the total over this cap are rejected in the browser with a
 notice.}
 
 \item{greeting}{See \code{\link[=chat_server]{chat_server()}}.}
+
+\item{history}{Whether a history-enabled \code{\link[=chat_server]{chat_server()}} will drive this
+chat. When \code{TRUE} (the default), the message box stays locked until the
+server says history is ready. Use \code{FALSE} when you write the chat loop
+yourself with \verb{observeEvent(input$<id>_user_input)} and \code{\link[=chat_append]{chat_append()}}.
+\code{show_history} stays as is: it only controls the drawer button.}
 
 \item{bookmark_on_input}{See \code{\link[=chat_server]{chat_server()}}.}
 

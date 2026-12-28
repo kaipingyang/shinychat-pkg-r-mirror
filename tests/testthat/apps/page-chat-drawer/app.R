@@ -1,6 +1,17 @@
 library(bslib)
 library(htmltools)
 library(shiny)
+# Load development sources in the app process when the test supplies a root.
+# During R CMD check the root is empty, so this tests the installed package.
+dev_package <- Sys.getenv("SHINYCHAT_TEST_DEV_PACKAGE")
+if (nzchar(dev_package)) {
+  pkgload::load_all(
+    dev_package,
+    export_all = FALSE,
+    attach_testthat = FALSE,
+    quiet = TRUE
+  )
+}
 library(shinychat)
 
 drawer_dependency <- htmlDependency(
@@ -29,6 +40,8 @@ drawer_content <- function(version, dependency = TRUE) {
 ui <- page_chat(
   title = "Page chat browser test",
   id = "chat",
+  # Hand-built loop, no history server: unlock the composer at startup.
+  history = FALSE,
   toolbar = tagList(
     actionButton("show_drawer", "Show drawer"),
     actionButton("update_drawer", "Update drawer"),

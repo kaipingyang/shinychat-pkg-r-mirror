@@ -6,16 +6,27 @@ chat_app_html <- function(app) {
   app$httpHandler(chat_app_request())$content
 }
 
-test_that("chat_app() rejects startup messages while history is enabled", {
+test_that("chat_app(messages = ) is removed", {
   client <- mock_chat_client()
   expect_snapshot(
     error = TRUE,
     chat_app(client, messages = list("Hi!"))
   )
-  expect_no_error(chat_app(client, messages = NULL))
-  expect_no_error(suppressWarnings(
-    chat_app(client, messages = list("Hi!"), history = FALSE)
-  ))
+  expect_error(
+    chat_app(client, messages = list("Hi!")),
+    class = "lifecycle_error_deprecated"
+  )
+  expect_error(
+    chat_app(client, messages = list("Hi!"), history = FALSE),
+    class = "lifecycle_error_deprecated"
+  )
+  # Any supplied `messages`, even `NULL`, fails when the app is built rather
+  # than when the first page renders.
+  expect_error(
+    chat_app(client, messages = NULL),
+    class = "lifecycle_error_deprecated"
+  )
+  expect_no_error(chat_app(client))
 })
 
 test_that("chat_app() composes a page chat with client-derived titles", {
@@ -41,6 +52,22 @@ test_that("chat_app() composes a page chat with client-derived titles", {
   )
   expect_match(html, 'id="chat-sidebar"', fixed = TRUE)
   expect_match(html, '<shiny-chat-history for="chat">', fixed = TRUE)
+})
+
+test_that("chat_app() marks its chat as history-owned", {
+  html <- chat_app_html(chat_app(mock_chat_client()))
+  expect_match(
+    html,
+    "data-shinychat-history",
+    fixed = TRUE
+  )
+
+  html_off <- chat_app_html(chat_app(mock_chat_client(), history = FALSE))
+  expect_false(grepl(
+    "data-shinychat-history",
+    html_off,
+    fixed = TRUE
+  ))
 })
 
 test_that("chat_app() forwards page and browser-title options", {

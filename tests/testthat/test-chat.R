@@ -3,53 +3,6 @@ library(htmltools)
 test_that("Chat component markup", {
   expect_snapshot(chat_ui("chat"))
 
-  expect_snapshot({
-    chat_ui("chat", messages = list("Foo", "Bar"))
-  })
-
-  expect_snapshot({
-    chat_ui(
-      "chat",
-      messages = list(
-        list(content = "Assistant", role = "assistant"),
-        list(content = "User", role = "user")
-      )
-    )
-  })
-
-  expect_snapshot({
-    chat_ui(
-      "chat",
-      messages = list(
-        div("Hello"),
-        span("world")
-      )
-    )
-  })
-
-  expect_snapshot({
-    render_tags(
-      chat_ui(
-        "chat",
-        messages = list(
-          div("Hello", htmlDependency("foo", "1.0.0", "")),
-          span("world")
-        )
-      )
-    )
-  })
-
-  # Initial messages with react elements are island-split
-  expect_snapshot({
-    react_tag <- tags$div("react", `data-shinychat-react` = NA)
-    chat_ui(
-      "chat",
-      messages = list(
-        tagList(tags$div("before"), react_tag, tags$div("after"))
-      )
-    )
-  })
-
   # TODO: it'd be nice to mock the shinyChatMessage custom messages
 })
 
@@ -133,54 +86,45 @@ test_that("chat_ui() errors for an invalid tool_grouping value", {
   )
 })
 
-test_that("chat_ui(icon_assistant = FALSE) removes the icon", {
-  # FALSE removes the icon: the container and each message carry icon="".
-  ui <- suppressWarnings(
-    chat_ui("chat", messages = list("Hello"), icon_assistant = FALSE)
+test_that("chat_ui() marks history-owned chats", {
+  # The bare attribute holds the composer until the server's first
+  # `history_update`.
+  expect_true(is.na(chat_ui("chat")$attribs[["data-shinychat-history"]]))
+  expect_null(
+    chat_ui("chat", history = FALSE)$attribs[["data-shinychat-history"]]
   )
-  expect_equal(ui$attribs[["icon-assistant"]], "")
+})
 
-  html <- as.character(ui)
-  expect_match(html, 'icon-assistant=""', fixed = TRUE)
-  expect_match(html, 'icon=""', fixed = TRUE)
+test_that("chat_ui() validates history", {
+  expect_snapshot(error = TRUE, chat_ui("chat", history = NA))
+  expect_snapshot(error = TRUE, chat_ui("chat", history = "yes"))
+})
+
+test_that("chat_ui(icon_assistant = FALSE) removes the icon", {
+  # FALSE removes the icon: the container carries icon-assistant="".
+  ui <- chat_ui("chat", icon_assistant = FALSE)
+  expect_equal(ui$attribs[["icon-assistant"]], "")
+  expect_match(as.character(ui), 'icon-assistant=""', fixed = TRUE)
 })
 
 test_that("chat_ui(icon_assistant = TRUE) omits the icon attribute", {
-  ui_true <- suppressWarnings(
-    chat_ui("chat", messages = list("Hello"), icon_assistant = TRUE)
-  )
+  ui_true <- chat_ui("chat", icon_assistant = TRUE)
   expect_null(ui_true$attribs[["icon-assistant"]])
   expect_no_match(as.character(ui_true), "icon-assistant", fixed = TRUE)
 })
 
 test_that("chat_ui(icon_assistant = NULL) (the default) removes the icon", {
-  ui_null <- suppressWarnings(chat_ui("chat", messages = list("Hello")))
+  ui_null <- chat_ui("chat")
   expect_equal(ui_null$attribs[["icon-assistant"]], "")
-
-  html <- as.character(ui_null)
-  expect_match(html, 'icon-assistant=""', fixed = TRUE)
-  expect_match(html, 'icon=""', fixed = TRUE)
+  expect_match(as.character(ui_null), 'icon-assistant=""', fixed = TRUE)
 })
 
-test_that("chat_ui() does not put the assistant icon on user messages", {
-  # User messages render `icon` directly, so the assistant default must not be
-  # copied onto them (it would misattribute who said what).
-  ui <- suppressWarnings(
-    chat_ui(
-      "chat",
-      messages = list(
-        list(role = "user", content = "Hi"),
-        list(role = "assistant", content = "Hello")
-      ),
-      icon_assistant = htmltools::HTML("<span>ROBOT</span>")
-    )
-  )
-
-  msgs <- strsplit(as.character(ui), "<shiny-chat-message ")[[1]]
-  expect_match(msgs[[2]], 'data-role="user"')
-  expect_false(grepl("ROBOT", msgs[[2]], fixed = TRUE))
-  expect_match(msgs[[3]], 'data-role="assistant"')
-  expect_true(grepl("ROBOT", msgs[[3]], fixed = TRUE))
+test_that("chat_ui() puts a custom assistant icon on the container only", {
+  icon <- htmltools::HTML("<span>ROBOT</span>")
+  ui <- chat_ui("chat", icon_assistant = icon)
+  expect_match(ui$attribs[["icon-assistant"]], "ROBOT", fixed = TRUE)
+  # No static messages: the icon appears only in the container attribute.
+  expect_no_match(as.character(ui), "<shiny-chat-message ", fixed = TRUE)
 })
 
 test_that("resolve_icon_attr() translates the boolean sentinel", {
@@ -261,8 +205,10 @@ test_that("chat_append_stream() returns the stream contents as list if not all t
   )
 })
 
-test_that("chat_append_stream() handles a stream that fails before it yields", {
+test_that("chat_append_stream() reports a stream that fails before it yields by notification only", {
   messages <- list()
+  actions <- list()
+  notices <- list()
   local_mocked_bindings(
     chat_append_message = function(
       id,
@@ -279,7 +225,17 @@ test_that("chat_append_stream() handles a stream that fails before it yields", {
         operation = operation
       )
       invisible()
+    },
+    send_chat_action = function(id, action, ...) {
+      actions[[length(actions) + 1L]] <<- action$type
     }
+  )
+  local_mocked_bindings(
+    showNotification = function(ui, ..., type = "message") {
+      notices[[length(notices) + 1L]] <<- list(ui = ui, type = type)
+      invisible()
+    },
+    .package = "shiny"
   )
   withr::local_options(shiny.sanitize.errors = TRUE)
 
@@ -301,22 +257,55 @@ test_that("chat_append_stream() handles a stream that fails before it yields", {
     expect_promise(p, "rejected")
     expect_equal(conditionMessage(res), "boom")
     expect_s3_class(res, "shiny.silent.error")
+
+    # Only the empty start and end of the display stream: the error is not an
+    # extra (or an enlarged) live assistant message.
     expect_length(messages, 2)
     expect_equal(
-      messages[[2]],
-      list(
-        id = "chat",
-        msg = list(
-          role = "assistant",
-          content = paste0(
-            "\n\n**An error occurred. Please try again or contact ",
-            "the app author.**"
-          )
-        ),
-        chunk = "end",
-        operation = "append"
-      )
+      map_chr(messages, function(m) as.character(m$chunk)),
+      c("start", "end")
     )
+    expect_equal(messages[[2]]$msg, list(role = "assistant", content = ""))
+    expect_equal(messages[[2]]$operation, "append")
+    expect_false(any(grepl(
+      "boom|error",
+      map_chr(messages, function(m) m$msg$content)
+    )))
+
+    # The loading state is cleared and the user is notified, sanitized.
+    expect_equal(unlist(actions), "remove_loading")
+    expect_length(notices, 1L)
+    expect_equal(notices[[1]]$type, "error")
+    expect_equal(
+      notices[[1]]$ui,
+      "An error occurred. Please try again or contact the app author."
+    )
+  })
+})
+
+test_that("chat_append_stream() notifies the actual message when errors are not sanitized", {
+  notices <- list()
+  local_mocked_bindings(
+    chat_append_message = function(...) invisible(),
+    send_chat_action = function(...) invisible()
+  )
+  local_mocked_bindings(
+    showNotification = function(ui, ...) {
+      notices[[length(notices) + 1L]] <<- ui
+      invisible()
+    },
+    .package = "shiny"
+  )
+  withr::local_options(shiny.sanitize.errors = FALSE)
+
+  shiny::withReactiveDomain(shiny::MockShinySession$new(), {
+    stream <- coro::generator(function() {
+      stop("visible-detail")
+      yield(1)
+    })
+    p <- chat_append_stream("chat", stream())
+    expect_warning(tryCatch(sync(p), error = identity), "chat_append_stream")
+    expect_equal(notices, list("visible-detail"))
   })
 })
 
@@ -345,6 +334,270 @@ test_that("chat_append_stream() handles errors in the stream", {
     expect_s3_class(res, class = "shiny.silent.error")
     expect_equal(conditionMessage(res), "boom")
   })
+})
+
+# A stream that holds its display open until `finish()` is called, or fails
+# with `fail()`. Mirrors a provider stream suspended on a network read.
+held_stream <- function() {
+  resolve <- NULL
+  reject <- NULL
+  gate <- promises::promise(function(res, rej) {
+    resolve <<- res
+    reject <<- rej
+  })
+  stream <- coro::async_generator(function() {
+    await(gate)
+    yield("held")
+  })
+  list(
+    stream = stream(),
+    finish = function() resolve(NULL),
+    fail = function() reject(simpleError("boom"))
+  )
+}
+
+# Records every message `chat_append_message()` would send, and whether the
+# history/bookmark hooks `chat_append_stream()` threads a stream through ran.
+local_append_spy <- function(env = parent.frame()) {
+  spy <- new.env(parent = emptyenv())
+  spy$messages <- list()
+  spy$bookmark <- 0L
+  spy$history <- 0L
+  local_mocked_bindings(
+    chat_append_message = function(id, msg, chunk = TRUE, ...) {
+      spy$messages[[length(spy$messages) + 1L]] <- list(
+        id = id,
+        content = msg$content,
+        chunk = chunk
+      )
+      invisible()
+    },
+    chat_update_bookmark = function(id, stream_promise, ...) {
+      spy$bookmark <- spy$bookmark + 1L
+      stream_promise
+    },
+    chat_history_on_response = function(id, stream_promise, ...) {
+      spy$history <- spy$history + 1L
+      stream_promise
+    },
+    .env = env
+  )
+  spy
+}
+
+# Settle `p`, returning its rejection (the second element) or value.
+settle <- function(p) {
+  tryCatch(sync(p), error = identity)
+}
+
+test_that("a second stream is rejected while one is active, then admitted", {
+  spy <- local_append_spy()
+  shiny::withReactiveDomain(shiny::MockShinySession$new(), {
+    session <- shiny::getDefaultReactiveDomain()
+    first <- held_stream()
+    p1 <- chat_append_stream("chat", first$stream)
+    expect_length(spy$messages, 1L)
+    expect_equal(spy$messages[[1]]$chunk, "start")
+    expect_equal(c(spy$bookmark, spy$history), c(1L, 1L))
+
+    second <- held_stream()
+    p2 <- chat_append_stream("chat", second$stream)
+    expect_warning(res <- settle(p2), "was rejected")
+    expect_s3_class(res, "shinychat_stream_active")
+    expect_s3_class(res, "shiny.silent.error")
+    expect_promise(p2, "rejected")
+    # Nothing reached the wire, the bookmark, or history for the refusal.
+    expect_length(spy$messages, 1L)
+    expect_equal(c(spy$bookmark, spy$history), c(1L, 1L))
+
+    first$finish()
+    expect_equal(sync(p1), "held")
+
+    third <- held_stream()
+    p3 <- chat_append_stream("chat", third$stream)
+    expect_length(spy$messages, 4L) # start, chunk, end of the first; then start
+    expect_equal(spy$messages[[4]]$chunk, "start")
+    third$finish()
+    expect_equal(sync(p3), "held")
+  })
+})
+
+test_that("chat_append() is rejected during an active stream and succeeds after", {
+  spy <- local_append_spy()
+  shiny::withReactiveDomain(shiny::MockShinySession$new(), {
+    held <- held_stream()
+    p <- chat_append_stream("chat", held$stream)
+    n <- length(spy$messages)
+
+    rejected <- chat_append("chat", "side-channel notice")
+    expect_warning(res <- settle(rejected), "was rejected")
+    expect_s3_class(res, "shinychat_stream_active")
+    expect_length(spy$messages, n)
+
+    held$finish()
+    sync(p)
+    n <- length(spy$messages)
+
+    expect_equal(sync(chat_append("chat", "later notice")), "later notice")
+    expect_equal(
+      vapply(spy$messages[-seq_len(n)], function(m) as.character(m$chunk), ""),
+      c("start", "TRUE", "end")
+    )
+  })
+})
+
+test_that("back-to-back complete appends are admitted in one flush", {
+  spy <- local_append_spy()
+  shiny::withReactiveDomain(shiny::MockShinySession$new(), {
+    p1 <- chat_append("chat", "one")
+    p2 <- chat_append("chat", "two")
+    expect_equal(sync(p1), "one")
+    expect_equal(sync(p2), "two")
+    expect_length(spy$messages, 6L)
+  })
+})
+
+test_that("the reservation is released after every terminal path", {
+  spy <- local_append_spy()
+  shiny::withReactiveDomain(shiny::MockShinySession$new(), {
+    expect_released <- function() {
+      held <- held_stream()
+      p <- chat_append_stream("chat", held$stream)
+      # A refused append proves the reservation is held; settling the probe
+      # proves it is free again.
+      expect_warning(
+        expect_s3_class(
+          settle(chat_append("chat", "x")),
+          "shinychat_stream_active"
+        ),
+        "was rejected"
+      )
+      held$finish()
+      sync(p)
+      expect_equal(sync(chat_append("chat", "ok")), "ok")
+    }
+    expect_released()
+
+    # Fails before the coroutine reaches its first `await`.
+    sync_fail <- coro::generator(function() {
+      stop("boom")
+      yield(1)
+    })
+    withr::local_options(shiny.sanitize.errors = TRUE)
+    expect_warning(
+      res <- settle(chat_append_stream("chat", sync_fail())),
+      "chat_append_stream"
+    )
+    expect_s3_class(res, "shiny.silent.error")
+    expect_equal(
+      sync(chat_append("chat", "after pre-yield")),
+      "after pre-yield"
+    )
+
+    # Fails after the stream is open.
+    held <- held_stream()
+    p <- chat_append_stream("chat", held$stream)
+    held$fail()
+    expect_warning(res <- settle(p), "chat_append_stream")
+    expect_equal(conditionMessage(res), "boom")
+    expect_equal(sync(chat_append("chat", "after error")), "after error")
+  })
+})
+
+test_that("a stream whose ownership is revoked releases without display", {
+  spy <- local_append_spy()
+  shiny::withReactiveDomain(shiny::MockShinySession$new(), {
+    current <- TRUE
+    drains <- 0L
+    ownership <- list(
+      owner = NULL,
+      current = function() current,
+      set_open = function(open) NULL,
+      note_chunk = function() NULL,
+      streamed = function() FALSE,
+      drained = function(final = NULL) drains <<- drains + 1L
+    )
+    held <- held_stream()
+    p <- chat_append_stream("chat", held$stream, ownership = ownership)
+
+    # Revoked while suspended: the display stream is over, so the next stream
+    # is admitted at once, without waiting for the old producer to settle.
+    current <- FALSE
+    n <- length(spy$messages)
+    next_stream <- held_stream()
+    p_next <- chat_append_stream("chat", next_stream$stream)
+    expect_equal(spy$messages[[n + 1L]]$chunk, "start")
+
+    # The stale producer settles later. It sends nothing, and releasing its
+    # own (superseded) token must not free the stream that replaced it.
+    n <- length(spy$messages)
+    held$finish()
+    sync(p)
+    expect_identical(drains, 1L)
+    expect_length(spy$messages, n)
+    expect_warning(
+      expect_s3_class(
+        settle(chat_append("chat", "x")),
+        "shinychat_stream_active"
+      ),
+      "was rejected"
+    )
+
+    next_stream$finish()
+    sync(p_next)
+    expect_equal(sync(chat_append("chat", "ok")), "ok")
+  })
+})
+
+test_that("a stale ownership that never settles does not strand the reservation", {
+  spy <- local_append_spy()
+  shiny::withReactiveDomain(shiny::MockShinySession$new(), {
+    current <- TRUE
+    drains <- 0L
+    ownership <- list(
+      owner = NULL,
+      current = function() current,
+      set_open = function(open) NULL,
+      note_chunk = function() NULL,
+      streamed = function() FALSE,
+      drained = function(final = NULL) drains <<- drains + 1L
+    )
+    # A synchronous stream whose first read observes the revocation and
+    # returns early, before the final chunk.
+    stream <- coro::generator(function() {
+      current <<- FALSE
+      yield("late")
+    })
+    p <- chat_append_stream("chat", stream(), ownership = ownership)
+    expect_null(sync(p))
+    expect_identical(drains, 1L)
+    expect_equal(sync(chat_append("chat", "ok")), "ok")
+  })
+})
+
+test_that("the reservation is keyed by the module-namespaced chat id", {
+  spy <- local_append_spy()
+  session <- shiny::MockShinySession$new()
+  a <- session$makeScope("a")
+  b <- session$makeScope("b")
+  held <- held_stream()
+  p <- chat_append_stream("chat", held$stream, session = a)
+
+  # Same id in another module, and the root, are separate chats.
+  expect_equal(sync(chat_append("chat", "b", session = b)), "b")
+  expect_equal(sync(chat_append("chat", "root", session = session)), "root")
+  expect_equal(sync(chat_append("other", "a-other", session = a)), "a-other")
+
+  expect_warning(
+    expect_s3_class(
+      settle(chat_append("chat", "x", session = a)),
+      "shinychat_stream_active"
+    ),
+    "active"
+  )
+  held$finish()
+  sync(p)
+  expect_equal(sync(chat_append("chat", "ok", session = a)), "ok")
 })
 
 test_that("chat_server handles string user_input values", {
@@ -501,7 +754,7 @@ test_that("chat_append_message() non-streaming message carries inline mixed segm
     class = c("shinychat_tool_result", "shinychat_block")
   )
 
-  chat_append_message(
+  result <- withVisible(chat_append_message(
     "chat",
     list(
       role = "assistant",
@@ -509,7 +762,8 @@ test_that("chat_append_message() non-streaming message carries inline mixed segm
     ),
     chunk = FALSE,
     session = session
-  )
+  ))
+  expect_identical(result, list(value = NULL, visible = FALSE))
 
   expect_length(captured, 1)
   msg <- captured[[1]]$action
@@ -1157,11 +1411,31 @@ test_that("build_wire_segments() coalesces adjacent bare strings with a paragrap
   expect_equal(segments[[2]]$content_type, "markdown")
 })
 
-test_that("build_wire_segments_static() coalesces adjacent bare strings", {
-  segments <- build_wire_segments_static(list("# Title", "body text"))$segments
-  expect_length(segments, 1)
-  expect_equal(segments[[1]]$content, "# Title\n\nbody text")
-  expect_equal(segments[[1]]$content_type, "markdown")
+test_that("build_html_island_segments_static() splits react islands and lifts deps", {
+  dep <- htmltools::htmlDependency("testdep-static", "1.0.0", "")
+  react_tag <- tags$div("react", `data-shinychat-react` = NA)
+  content <- tagList(tags$div("before", dep), react_tag, tags$div("after"))
+
+  result <- build_html_island_segments_static(content)
+
+  types <- vapply(
+    result$segments,
+    function(seg) seg[["type"]] %||% "html",
+    character(1)
+  )
+  expect_equal(types, c("html_block", "html", "html_block"))
+  expect_equal(result$segments[[2]]$content_type, "html")
+  expect_match(
+    result$segments[[2]]$content,
+    "data-shinychat-react",
+    fixed = TRUE
+  )
+
+  # Deps are returned alongside, not serialized onto the block.
+  expect_true(
+    "testdep-static" %in% vapply(result$deps, function(d) d$name, character(1))
+  )
+  expect_null(attr(result$segments[[1]], "shinychat_html_deps"))
 })
 
 test_that("chat_append_message() mixed tagList renders all children in one html_block", {
@@ -1337,382 +1611,29 @@ test_that("chat_server() exposes a failed response until the next succeeds", {
   })
 })
 
-
-tool_result_block <- function(
-  request_id = "r1",
-  tool_name = "get_weather",
-  status = "success",
-  value = "72F and sunny"
-) {
-  new_tool_card(
-    "tool_result",
-    request_id = request_id,
-    tool_name = tool_name,
-    status = status,
-    value = value
+test_that("chat_ui(messages = ) is removed", {
+  expect_error(
+    chat_ui("chat", messages = list("Foo", "Bar")),
+    class = "lifecycle_error_deprecated"
   )
-}
-
-test_that("chat_ui() emits data-initial-messages when a message carries a block", {
-  block <- tool_result_block()
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      list(role = "assistant", content = block)
-    )
+  expect_error(
+    chat_ui("chat", messages = NULL),
+    class = "lifecycle_error_deprecated"
   )
-
-  expect_false(is.null(ui$attribs[["data-initial-messages"]]))
-
-  html <- as.character(ui)
-  expect_false(grepl("<shiny-chat-message ", html, fixed = TRUE))
-  expect_true(grepl("<shiny-chat-messages", html, fixed = TRUE))
+  expect_snapshot(error = TRUE, chat_ui("chat", messages = list("Foo")))
 })
 
-test_that("chat_ui() data-initial-messages JSON has expected structure", {
-  block <- tool_result_block()
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      list(role = "assistant", content = block)
-    )
+test_that("page_chat(messages = ) and chat_mod_ui(messages = ) are removed", {
+  expect_error(
+    page_chat("Assistant", messages = "Hi!"),
+    class = "lifecycle_error_deprecated"
   )
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
+  expect_error(
+    page_chat("Assistant", messages = NULL),
+    class = "lifecycle_error_deprecated"
   )
-
-  expect_type(parsed, "list")
-  expect_length(parsed, 1)
-
-  entry <- parsed[[1]]
-  expect_equal(entry$role, "assistant")
-  expect_type(entry$segments, "list")
-  expect_length(entry$segments, 1)
-
-  seg <- entry$segments[[1]]
-  expect_equal(seg$type, "tool_result")
-  expect_equal(seg$version, 1)
-  expect_equal(seg$request_id, "r1")
-  expect_equal(seg$tool_name, "get_weather")
-  expect_equal(seg$status, "success")
-
-  json_str <- as.character(ui$attribs[["data-initial-messages"]])
-  expect_false(grepl("html_deps", json_str, fixed = TRUE))
-})
-
-test_that("chat_ui() preserves mixed content order in data-initial-messages", {
-  block <- tool_result_block(request_id = "r2", tool_name = "calc")
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      list(role = "assistant", content = list("The answer is:", block))
-    )
+  expect_error(
+    suppressWarnings(chat_mod_ui("chat", messages = list("Hi!"))),
+    class = "lifecycle_error_deprecated"
   )
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
-  )
-
-  expect_length(parsed, 1)
-  segments <- parsed[[1]]$segments
-  expect_length(segments, 2)
-
-  expect_false("type" %in% names(segments[[1]]))
-  expect_equal(segments[[1]]$content, "The answer is:")
-  expect_equal(segments[[1]]$content_type, "markdown")
-
-  expect_equal(segments[[2]]$type, "tool_result")
-  expect_equal(segments[[2]]$request_id, "r2")
-})
-
-test_that("chat_ui() opts the whole list into JSON when any message has a block", {
-  block <- tool_result_block()
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      list(role = "user", content = "Hi there"),
-      list(role = "assistant", content = block)
-    )
-  )
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
-  )
-
-  expect_length(parsed, 2)
-  expect_equal(parsed[[1]]$role, "user")
-  expect_equal(parsed[[2]]$role, "assistant")
-
-  expect_false("type" %in% names(parsed[[1]]$segments[[1]]))
-  expect_equal(parsed[[1]]$segments[[1]]$content, "Hi there")
-  expect_false("icon" %in% names(parsed[[1]]))
-
-  expect_equal(parsed[[2]]$segments[[1]]$type, "tool_result")
-  expect_true("icon" %in% names(parsed[[2]]))
-})
-
-test_that("chat_ui() lifts block-level html deps onto the container", {
-  block <- tool_result_block()
-  dep <- htmltools::htmlDependency("testdep-block", "2.3.4", "")
-  attr(block, "shinychat_html_deps") <- list(dep)
-
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      list(role = "assistant", content = block)
-    )
-  )
-
-  rendered <- htmltools::renderTags(ui)
-  dep_names <- vapply(rendered$dependencies, function(d) d$name, character(1))
-  expect_true("testdep-block" %in% dep_names)
-
-  json_str <- as.character(ui$attribs[["data-initial-messages"]])
-  expect_false(grepl("html_deps", json_str, fixed = TRUE))
-})
-
-test_that("chat_ui() string-only messages use static tags, no data-initial-messages", {
-  ui <- chat_ui("chat", messages = list("Foo", "Bar"))
-
-  expect_null(ui$attribs[["data-initial-messages"]])
-
-  html <- as.character(ui)
-  expect_true(grepl("<shiny-chat-message ", html, fixed = TRUE))
-  expect_true(grepl("Foo", html, fixed = TRUE))
-  expect_true(grepl("Bar", html, fixed = TRUE))
-})
-
-test_that("chat_ui() string-only messages with role use static tags", {
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      list(content = "Assistant", role = "assistant"),
-      list(content = "User", role = "user")
-    )
-  )
-
-  expect_null(ui$attribs[["data-initial-messages"]])
-
-  html <- as.character(ui)
-  expect_true(grepl("<shiny-chat-message ", html, fixed = TRUE))
-  expect_true(grepl('data-role="assistant"', html, fixed = TRUE))
-  expect_true(grepl('data-role="user"', html, fixed = TRUE))
-})
-
-test_that("chat_ui() NULL messages produces no data-initial-messages", {
-  ui <- chat_ui("chat")
-  expect_null(ui$attribs[["data-initial-messages"]])
-  expect_true(grepl("<shiny-chat-messages", as.character(ui), fixed = TRUE))
-})
-
-test_that("chat_ui() single block (not in a list) carries data-initial-messages", {
-  block <- tool_result_block()
-  ui <- chat_ui("chat", messages = list(block))
-
-  expect_false(is.null(ui$attribs[["data-initial-messages"]]))
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
-  )
-  expect_length(parsed, 1)
-  expect_equal(parsed[[1]]$role, "assistant")
-  expect_equal(parsed[[1]]$segments[[1]]$type, "tool_result")
-})
-
-test_that("chat_ui() web_search block carries data-initial-messages", {
-  block <- new_web_block("web_search", query = "test query")
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      list(role = "assistant", content = block)
-    )
-  )
-
-  expect_false(is.null(ui$attribs[["data-initial-messages"]]))
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
-  )
-  expect_equal(parsed[[1]]$segments[[1]]$type, "web_search")
-  expect_equal(parsed[[1]]$segments[[1]]$version, 1)
-  expect_equal(parsed[[1]]$segments[[1]]$query, "test query")
-})
-
-test_that("chat_ui() html_block from non-string HTML content", {
-  react_tag <- tags$div("react", `data-shinychat-react` = NA)
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      tagList(tags$div("before"), react_tag, tags$div("after"))
-    )
-  )
-
-  expect_false(is.null(ui$attribs[["data-initial-messages"]]))
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
-  )
-  seg_types <- vapply(
-    parsed[[1]]$segments,
-    function(s) {
-      if ("type" %in% names(s)) s$type else "string"
-    },
-    character(1)
-  )
-  expect_true("html_block" %in% seg_types)
-})
-
-
-test_that("chat_ui() mixed content with a plain tag produces an html_block island (not a bare html string)", {
-  block <- tool_result_block()
-  plain_tag <- tags$div("trusted HTML")
-  ui <- chat_ui(
-    "chat",
-    messages = list(
-      list(
-        role = "assistant",
-        content = list("Here is a block:", block, plain_tag)
-      )
-    )
-  )
-
-  expect_false(is.null(ui$attribs[["data-initial-messages"]]))
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
-  )
-
-  segments <- parsed[[1]]$segments
-
-  seg_types <- vapply(
-    segments,
-    function(s) if ("type" %in% names(s)) s$type else "string",
-    character(1)
-  )
-
-  expect_true("html_block" %in% seg_types)
-
-  html_block_seg <- segments[[which(seg_types == "html_block")]]
-  expect_match(html_block_seg$content, "trusted HTML", fixed = TRUE)
-  expect_equal(html_block_seg$version, 1)
-
-  html_string_segs <- segments[
-    seg_types == "string" &
-      vapply(
-        segments,
-        function(s) {
-          "content_type" %in% names(s) && identical(s$content_type, "html")
-        },
-        logical(1)
-      )
-  ]
-  for (seg in html_string_segs) {
-    expect_false(grepl("trusted HTML", seg$content, fixed = TRUE))
-  }
-})
-
-test_that("chat_ui() direct html_block initial message serializes as a block with type/version intact", {
-  html_block <- new_html_block("<p>trusted island HTML</p>")
-
-  ui <- chat_ui("chat", messages = list(html_block))
-
-  expect_false(is.null(ui$attribs[["data-initial-messages"]]))
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
-  )
-
-  expect_length(parsed, 1)
-  entry <- parsed[[1]]
-  expect_equal(entry$role, "assistant")
-  expect_length(entry$segments, 1)
-
-  seg <- entry$segments[[1]]
-  expect_equal(seg$type, "html_block")
-  expect_equal(seg$version, 1)
-  expect_match(seg$content, "trusted island HTML", fixed = TRUE)
-})
-
-test_that("chat_ui() direct html_block with deps serializes as a block, deps lifted to container", {
-  html_block <- new_html_block("<p>island with deps</p>")
-  dep <- htmltools::htmlDependency("testdep-htmlblock", "1.0.0", "")
-  attr(html_block, "shinychat_html_deps") <- list(dep)
-
-  ui <- chat_ui("chat", messages = list(html_block))
-
-  expect_false(is.null(ui$attribs[["data-initial-messages"]]))
-
-  parsed <- jsonlite::fromJSON(
-    as.character(ui$attribs[["data-initial-messages"]]),
-    simplifyDataFrame = FALSE,
-    simplifyVector = FALSE
-  )
-
-  seg <- parsed[[1]]$segments[[1]]
-  expect_equal(seg$type, "html_block")
-  expect_equal(seg$version, 1)
-
-  json_str <- as.character(ui$attribs[["data-initial-messages"]])
-  expect_false(grepl("html_deps", json_str, fixed = TRUE))
-
-  rendered <- htmltools::renderTags(ui)
-  dep_names <- vapply(rendered$dependencies, function(d) d$name, character(1))
-  expect_true("testdep-htmlblock" %in% dep_names)
-})
-
-test_that("chat_ui() block-bearing initial messages compile bslib deps against the current theme", {
-  skip_if_not_installed("bslib")
-  skip_if_not_installed("withr")
-
-  render_card_css <- function() {
-    ui <- chat_ui(
-      "chat",
-      messages = list(
-        list(
-          role = "assistant",
-          content = list(
-            "Here is a card:",
-            tool_result_block(),
-            bslib::card("Theme-aware card")
-          )
-        )
-      )
-    )
-    rendered <- htmltools::renderTags(ui)
-    expect_false(is.null(ui$attribs[["data-initial-messages"]]))
-    comp <- Filter(
-      function(d) d$name == "bslib-component-css",
-      rendered$dependencies
-    )
-    expect_true(length(comp) > 0)
-    readLines(
-      file.path(comp[[1]]$src$file, comp[[1]]$stylesheet),
-      warn = FALSE
-    )
-  }
-
-  old_theme <- bslib::bs_global_set(bslib::bs_theme(preset = "flatly"))
-  css_flatly <- render_card_css()
-  bslib::bs_global_set(bslib::bs_theme())
-  css_default <- render_card_css()
-  bslib::bs_global_set(old_theme)
-
-  expect_false(identical(css_flatly, css_default))
 })

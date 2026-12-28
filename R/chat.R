@@ -64,7 +64,8 @@
 #' ui <- page_fillable(
 #'   chat_ui(
 #'     "chat",
-#'     greeting = chat_greeting("## Welcome!\n\nHow can I help you today?")
+#'     greeting = chat_greeting("## Welcome!\n\nHow can I help you today?"),
+#'     history = FALSE
 #'   )
 #' )
 #'
@@ -318,7 +319,7 @@ chat_greeting <- function(
 #' library(shinychat)
 #'
 #' ui <- page_fillable(
-#'   chat_ui("chat", fill = TRUE)
+#'   chat_ui("chat", fill = TRUE, history = FALSE)
 #' )
 #'
 #' server <- function(input, output, session) {
@@ -339,26 +340,8 @@ chat_greeting <- function(
 #'
 #' @param id The ID of the chat element
 #' @param ... Extra HTML attributes to include on the chat element
-#' @param messages Deprecated. A list of messages to prepopulate the chat with.
-#'   Startup messages can't be recorded by the conversation-history feature.
-#'   Use `greeting` for a startup message, `chat_append()` to replay messages
-#'   from the server, or set `history = FALSE` in [chat_server()] if you're
-#'   managing conversation state yourself. Each message can be one of the following:
-#'
-#'   * A string, which is interpreted as markdown and rendered to HTML on the
-#'     client.
-#'     * To prevent interpreting as markdown, mark the string as
-#'       [htmltools::HTML()].
-#'   * A UI element.
-#'     * This includes [htmltools::tagList()], which takes UI elements
-#'       (including strings) as children. Strings inside a tagList are
-#'       literal text (HTML-escaped), not markdown. Use
-#'       [htmltools::HTML()] for trusted raw HTML strings.
-#'   * A named list of `content` and `role`. The `content` can contain content
-#'     as described above, and the `role` can be "assistant" or "user".
-#'   * Advanced: a `list()` mixing bare strings and UI elements interleaves
-#'     markdown and HTML in one message, in order. This API is provisional
-#'     and may change in a future release.
+#' @param messages `r lifecycle::badge("deprecated")` Removed; supplying `messages` is an error. Use `greeting`
+#'   for a startup message, or [chat_append()] to add messages from the server.
 #'
 #' @param greeting An optional greeting to display when the chat first loads.
 #'   Can be a [chat_greeting()] object, or a plain string (which is auto-wrapped
@@ -404,13 +387,10 @@ chat_greeting <- function(
 #'   types to restrict what is accepted (each must be one of the supported
 #'   types).
 #'
-#'   The shape of `input$<id>_user_input` is determined by this argument, so it
-#'   is predictable for a given app. When attachments are disabled (the
-#'   default), it is the typed text as a character string, exactly as before.
-#'   When attachments are enabled, it is always a list of ellmer
-#'   [ellmer::Content] objects (the typed text, if any, followed by one content
-#'   object per attachment) - a list even when no files were attached. Splice
-#'   the list into a chat method's `...` with `!!!`, e.g.
+#'   `input$<id>_user_input` is always a list of ellmer [ellmer::Content]
+#'   objects: the typed text (when not empty) followed by one content per
+#'   attachment, whatever this argument is set to - a list even when no files
+#'   were attached. Splice it into a chat method's `...` with `!!!`, e.g.
 #'   `client$stream_async(!!!input$<id>_user_input)`. (No [rlang::inject()] is
 #'   needed: ellmer's chat methods collect `...` with dynamic dots.)
 #'
@@ -433,6 +413,11 @@ chat_greeting <- function(
 #'   and [chat_drawer()] supplies its initial configuration.
 #' @param show_history Whether to show the built-in history selector. Defaults
 #'   to `TRUE`; setting it to `FALSE` only hides its presentation.
+#' @param history Whether a history-enabled [chat_server()] will drive this
+#'   chat. When `TRUE` (the default), the message box stays locked until the
+#'   server says history is ready. Use `FALSE` when you write the chat loop
+#'   yourself with `observeEvent(input$<id>_user_input)` and [chat_append()].
+#'   `show_history` stays as is: it only controls the drawer button.
 #' @param tool_grouping Controls how tool calls are grouped together in the
 #'   compact activity rows:
 #'   * `"tool"` (default): calls to the *same* tool within a turn's contiguous
@@ -469,6 +454,7 @@ chat_ui <- function(
   footer = NULL,
   toolbar_input = NULL,
   show_history = TRUE,
+  history = TRUE,
   show_thinking_after_s = 0,
   width = "min(clamp(680px, 50vw, 760px), 100%)",
   height = "auto",
@@ -479,7 +465,7 @@ chat_ui <- function(
   submit_key = c("enter", "enter+modifier"),
   allow_attachments = NULL,
   tool_grouping = c("tool", "none", "all"),
-  messages = NULL
+  messages = deprecated()
 ) {
   submit_key <- rlang::arg_match(submit_key)
   tool_grouping <- rlang::arg_match(tool_grouping)
@@ -494,17 +480,23 @@ chat_ui <- function(
       "`show_thinking_after_s` must be a finite number no greater than 60 seconds."
     )
   }
-  if (!is.null(messages)) {
-    lifecycle::deprecate_warn(
+  if (lifecycle::is_present(messages)) {
+    lifecycle::deprecate_stop(
       "0.5.0",
       "chat_ui(messages = )",
       details = c(
         "Startup messages can't be recorded by the conversation-history feature.",
-        "Use `greeting` for a startup message, `chat_append()` to replay messages from the server, or set `history = FALSE` in `chat_server()` if you're managing conversation state yourself."
+        "Use `greeting` for a startup message, or `chat_append()` to add messages from the server."
       )
     )
   }
   chat_validate_boolean(show_history, "show_history")
+  if (!rlang::is_bool(history)) {
+    rlang::abort(
+      "`history` must be `TRUE` or `FALSE`.",
+      class = "shinychat_error_invalid_input"
+    )
+  }
   drawer <- normalize_chat_drawer(drawer)
   # `NULL` (the default) means no assistant icon; `TRUE` opts back into the
   # built-in robot icon (see `resolve_icon_attr()`).
@@ -516,81 +508,6 @@ chat_ui <- function(
   }
 
   icon_attr <- resolve_icon_attr(icon_assistant)
-
-  # Block-carrying initial messages go into data-initial-messages JSON
-  # (static tags carry strings only); html deps attach to the container.
-  # Mirrors Python's chat_ui().
-  initial_messages_attr <- NULL
-  initial_message_deps <- list()
-
-  any_blocks <- FALSE
-  if (!is.null(messages) && length(messages) > 0) {
-    for (msg in messages) {
-      content <- msg
-      if (
-        is.list(msg) &&
-          !inherits(msg, "shinychat_block") &&
-          ("content" %in% names(msg))
-      ) {
-        content <- msg[["content"]]
-      }
-      if (message_has_blocks(content)) {
-        any_blocks <- TRUE
-        break
-      }
-    }
-  }
-
-  if (any_blocks) {
-    initial_entries <- list()
-    for (msg in messages) {
-      payload <- initial_message_payload(msg, icon_attr)
-      initial_entries[[length(initial_entries) + 1]] <- payload$entry
-      initial_message_deps <- c(initial_message_deps, payload$deps)
-    }
-    initial_messages_attr <- jsonlite::toJSON(
-      initial_entries,
-      auto_unbox = TRUE,
-      null = "null"
-    )
-  }
-
-  message_tags <- if (any_blocks) {
-    list()
-  } else {
-    lapply(messages, function(x) {
-      role <- "assistant"
-      content <- x
-      if (
-        is.list(x) &&
-          !inherits(x, "shinychat_block") &&
-          ("content" %in% names(x))
-      ) {
-        content <- x[["content"]]
-        role <- x[["role"]] %||% role
-      }
-
-      # `content` is most likely a string, so avoid overhead in that case
-      # (it's also important that we *don't escape HTML* here).
-      if (is.character(content)) {
-        ui <- list(html = paste(content, collapse = "\n"), deps = list())
-      } else {
-        ui <- render_island_string(content)
-      }
-
-      tag(
-        "shiny-chat-message",
-        rlang::list2(
-          `data-role` = role,
-          content = ui[["html"]],
-          # The assistant default must not leak onto user messages, which render
-          # `message.icon` directly (no assistant fallback chain).
-          icon = if (!identical(role, "user")) icon_attr,
-          ui[["deps"]],
-        )
-      )
-    })
-  }
 
   toolbar_tag <- NULL
   if (!is.null(toolbar_input)) {
@@ -693,17 +610,19 @@ chat_ui <- function(
         format(show_thinking_after_s, scientific = FALSE)
       },
       `show-history` = if (!show_history) "false",
+      # Boolean presence marks this chat as history-owned: the browser holds
+      # a submission in the composer until the server accepts or rejects it.
+      `data-shinychat-history` = if (isTRUE(history)) NA,
       `allow-attachments` = attachment_attrs$allow,
       `attachment-accept` = attachment_attrs$accept,
       `max-attachment-size` = max_attachment_size,
       # Also include icon on the parent so that when messages are dynamically added,
       # we know the default icon has changed
-      `icon-assistant` = resolve_icon_attr(icon_assistant),
+      `icon-assistant` = icon_attr,
       `icon-send` = resolve_send_icon_attr(icon_send),
       greeting = greeting_attr,
-      `data-initial-messages` = initial_messages_attr,
       ...,
-      tag("shiny-chat-messages", message_tags),
+      tag("shiny-chat-messages", list()),
       tag(
         "shiny-chat-input",
         list(id = paste0(id, "_user_input"), placeholder = placeholder)
@@ -714,8 +633,7 @@ chat_ui <- function(
       shinychat_deps(),
       htmltools::findDependencies(icon_assistant),
       htmltools::findDependencies(icon_send),
-      greeting_deps,
-      initial_message_deps
+      greeting_deps
     )
   )
 
@@ -764,6 +682,75 @@ resolve_aside_favicon <- function() {
 #' the error. If the `chat_append` call is the last expression in a Shiny
 #' observer, shinychat will log the error message and show a message that the
 #' error occurred in the chat UI.
+#'
+#' # One active stream at a time
+#'
+#' A chat shows one foreground message stream at a time, whether it is a
+#' response from [chat_server()] or one you append yourself. While a stream is
+#' active, `chat_append()` is rejected, including a complete message such as a
+#' notice or a tool result, and so is starting a second stream. A stream is
+#' active from the moment `chat_append()` is called until the promise it
+#' returns settles (resolves, rejects, or the response is stopped). The rejected
+#' call returns a promise that rejects with a `"shinychat_stream_active"` error
+#' and logs a warning. It sends nothing to the chat, runs no history or bookmark
+#' update, and is never queued, so wait for the active stream's promise to
+#' settle and then call `chat_append()` again. Complete messages
+#' appended one after another, outside a stream, are all accepted.
+#'
+#' Content that arrives as part of the active stream, such as tool requests
+#' and results that ellmer streams with `stream = "content"`, is unaffected.
+#' [chat_append_message()], used for replay and progress text, is not guarded.
+#' Greetings set with [chat_set_greeting()] and [markdown_stream()] are
+#' separate outputs and do not take part.
+#'
+#' # History
+#'
+#' When [chat_server()] history is on, a complete message appended after the
+#' user's message was admitted and before the response starts streaming, such
+#' as a notice appended from inside `stream_async()` or from an observer, is
+#' saved with that exchange, between the user's message and the response. It
+#' does not open a new conversation position, change the exchange's outcome, or
+#' appear in saved history until the exchange's response concludes. If the
+#' response fails, the notice is kept and the response is not. A message with
+#' `role = "user"` is saved as displayed content, never as the exchange's
+#' accepted input.
+#'
+#' A complete message appended with no exchange open, such as a standalone
+#' notice before anything was sent or a message after a response concluded, is
+#' saved as its own conversation position that has no user input. In a new
+#' conversation the first such message is the conversation's starting
+#' position, and later ones follow the selected position, so they restore in
+#' order after a reload. An assistant message captures the model's context
+#' and, when you registered `on_save`, settles app values like a response; a
+#' `role = "user"` message is displayed content that adds nothing to the
+#' model's context and never becomes accepted input, so it has no Edit or
+#' Retry. A concluded exchange is never reopened. While history cannot record
+#' (before it has loaded, while a conversation is restoring or read-only, or
+#' when the selected position has no usable model checkpoint), the message is
+#' displayed but not saved.
+#'
+#' A stream you append (a generator, promise, or promise generator) follows the
+#' same rules once it ends, never while it runs: nothing of it is saved
+#' part-way, so a reload during the stream restores no partial message. A
+#' stream started after the user's message was admitted and before the response
+#' starts is saved with that exchange, in order, and does not conclude it,
+#' provided it has ended before the response starts. With [chat_server()], a
+#' stream still running when the response starts makes the response fail ("The
+#' response stream could not be started"), and that stream's content is shown
+#' but not saved; await the stream's promise before the response starts. A
+#' stream started with no
+#' exchange open is saved as its own position, with the same role rules as a
+#' complete message. If it fails, the content it had shown that can be saved is
+#' kept, along with a safe error explanation. A failed `role = "user"` stream
+#' stays a position the conversation can continue from. While such a stream
+#' runs, the message box cannot send, because the position it occupies is not
+#' yet a place to continue from. A stream that never ends (for example, one
+#' interrupted by a disconnect) inside an existing conversation leaves an
+#' interrupted position that restores with no partial content; one that would
+#' have started a new conversation saves nothing.
+#'
+#' Content appended while history cannot record is displayed as usual but is
+#' not saved.
 #'
 #' # Asides
 #'
@@ -910,7 +897,9 @@ resolve_aside_favicon <- function() {
 #'   error. This promise resolves when the message has been successfully sent to
 #'   the client; note that it does not guarantee that the message was actually
 #'   received or rendered by the client. The promise rejects if an error occurs
-#'   while processing the response (see the "Error handling" section).
+#'   while processing the response (see the "Error handling" section), or if
+#'   another stream is already active (see the "One active stream at a time"
+#'   section).
 #'
 #' @examplesIf interactive()
 #' library(shiny)
@@ -938,7 +927,7 @@ resolve_aside_favicon <- function() {
 #' })
 #'
 #' ui <- page_fillable(
-#'   chat_ui("chat", fill = TRUE)
+#'   chat_ui("chat", fill = TRUE, history = FALSE)
 #' )
 #'
 #' server <- function(input, output, session) {
@@ -961,6 +950,17 @@ chat_append <- function(
   check_active_session(session)
   role <- match.arg(role)
 
+  owner <- resolve_history_owner(session, id)
+  # When a stream holds the display, let the normal reservation reject the
+  # append before it can reach the wire or history.
+  if (
+    inherits(owner, "HistoryOwnerV2") && !display_stream_active(id, session)
+  ) {
+    display <- owner$append_ui(response, role, icon)
+    if (!is.null(display)) {
+      return(display)
+    }
+  }
   stream <- as_generator(response)
   chat_append_stream(id, stream, role = role, icon = icon, session = session)
 }
@@ -1209,141 +1209,6 @@ build_html_island_segments_static <- function(content) {
   list(segments = segments, deps = all_deps)
 }
 
-# Session-free variant of build_wire_segments for the static chat_ui() path.
-# Returns list(segments, deps) where deps are raw html_dependency objects for
-# the caller to attach to the container tag. Mirrors Python's
-# initial_message_payload().
-build_wire_segments_static <- function(content) {
-  all_deps <- list()
-
-  if (inherits(content, "shinychat_block")) {
-    block <- as.list(content)
-    result <- process_block_deps_static(block)
-    all_deps <- c(all_deps, result$deps)
-    list(segments = list(result$block), deps = all_deps)
-  } else {
-    segments <- list()
-    for (item in content) {
-      if (inherits(item, "shinychat_block")) {
-        block <- as.list(item)
-        result <- process_block_deps_static(block)
-        all_deps <- c(all_deps, result$deps)
-        segments[[length(segments) + 1]] <- result$block
-      } else if (is.character(item) && !inherits(item, "html")) {
-        segments <- append_markdown_segment(segments, as.character(item))
-      } else if (
-        inherits(item, c("html", "shiny.tag", "shiny.tag.list", "htmlwidget"))
-      ) {
-        island_result <- build_html_island_segments_static(item)
-        all_deps <- c(all_deps, island_result$deps)
-        segments <- c(segments, island_result$segments)
-      } else {
-        segments <- append_markdown_segment(segments, as.character(item))
-      }
-    }
-    list(segments = segments, deps = all_deps)
-  }
-}
-
-# Detect whether a message's content carries any shinychat_block content.
-# Any blocks at all → the whole list goes to JSON. Checks four forms
-# chat_ui() accepts: direct block, mixed list with blocks, string-typed
-# HTML, and non-string HTML that produces islands.
-message_has_blocks <- function(content) {
-  if (inherits(content, "shinychat_block")) {
-    return(TRUE)
-  }
-  if (
-    is.list(content) &&
-      !inherits(content, c("shiny.tag", "shiny.tag.list", "html", "htmlwidget"))
-  ) {
-    return(any(vapply(content, inherits, logical(1), "shinychat_block")))
-  }
-  # String-typed HTML: becomes a single html_block via the island derivation.
-  if (is.character(content) && inherits(content, "html")) {
-    return(TRUE)
-  }
-  # Non-string HTML content: check whether island splitting would produce
-  # any islands.
-  if (inherits(content, c("shiny.tag", "shiny.tag.list", "htmlwidget"))) {
-    islands <- split_html_islands(content)
-    return(any(vapply(islands, inherits, logical(1), "shinychat_island")))
-  }
-  FALSE
-}
-
-# Build one data-initial-messages JSON entry for a message, session-free.
-# Returns list(entry, deps) where entry = {role, segments, icon?, attachments?}
-# with html_deps stripped from every block, and deps = raw html_dependency
-# objects for the caller to attach to the container. Mirrors Python's
-# initial_message_payload().
-initial_message_payload <- function(msg, icon_attr) {
-  role <- "assistant"
-  content <- msg
-  if (
-    is.list(msg) &&
-      !inherits(msg, "shinychat_block") &&
-      ("content" %in% names(msg))
-  ) {
-    content <- msg[["content"]]
-    role <- msg[["role"]] %||% role
-  }
-
-  is_block <- inherits(content, "shinychat_block")
-  is_mixed_list <- is.list(content) &&
-    !is_block &&
-    !inherits(content, c("shiny.tag", "shiny.tag.list", "html", "htmlwidget"))
-  is_non_string_html <- inherits(
-    content,
-    c("shiny.tag", "shiny.tag.list", "htmlwidget")
-  )
-  is_string_html <- is.character(content) && inherits(content, "html")
-
-  if (is_block || is_mixed_list || is_non_string_html || is_string_html) {
-    if (is_non_string_html || is_string_html) {
-      segments_result <- build_html_island_segments_static(content)
-    } else {
-      segments_result <- build_wire_segments_static(content)
-    }
-    wire_segments <- segments_result$segments
-    all_deps <- segments_result$deps
-  } else {
-    # Plain character content (markdown string).
-    wire_segments <- list(list(
-      content = paste(content, collapse = "\n"),
-      content_type = "markdown"
-    ))
-    all_deps <- list()
-  }
-
-  # Strip html_deps from every block segment so they don't enter the JSON.
-  # Raw dep objects are collected separately and attached to the container.
-  segments <- lapply(wire_segments, function(seg) {
-    if ("type" %in% names(seg) && "html_deps" %in% names(seg)) {
-      seg[names(seg) != "html_deps"]
-    } else {
-      seg
-    }
-  })
-
-  entry <- list(role = role, segments = segments)
-  # Mirror the static tag path: the assistant-icon default must not leak onto
-  # user messages.
-  if (!identical(role, "user") && !is.null(icon_attr)) {
-    entry$icon <- icon_attr
-  }
-  # Attachments (when present on the message list form)
-  if (
-    is.list(msg) &&
-      !is.null(msg[["attachments"]]) &&
-      length(msg$attachments) > 0
-  ) {
-    entry$attachments <- msg$attachments
-  }
-
-  list(entry = entry, deps = all_deps)
-}
-
 #' Low-level function to append a message to a chat control
 #'
 #' For advanced users who want to control the message chunking behavior. Most
@@ -1404,7 +1269,7 @@ initial_message_payload <- function(msg, icon_attr) {
 #' })
 #'
 #' ui <- page_fillable(
-#'   chat_ui("chat", fill = TRUE)
+#'   chat_ui("chat", fill = TRUE, history = FALSE)
 #' )
 #'
 #' server <- function(input, output, session) {
@@ -1426,7 +1291,47 @@ chat_append_message <- function(
   session = getDefaultReactiveDomain()
 ) {
   check_active_session(session)
+  emit_chat_message(id, msg, chunk, operation, icon, session)
+  invisible(NULL)
+}
 
+# A dynamically scoped listener for the display payloads `emit_chat_message()`
+# sends for the chunks of a stream. `chat_append_stream_impl()` installs one
+# around each of its `chat_append_message()` calls so a history owner can
+# accumulate the message a UI stream displays, without changing what that
+# exported function returns.
+emit_sink <- new.env(parent = emptyenv())
+emit_sink$fn <- NULL
+
+with_emit_sink <- function(fn, code) {
+  previous <- emit_sink$fn
+  emit_sink$fn <- fn
+  on.exit(emit_sink$fn <- previous)
+  force(code)
+}
+
+# Hand one chunk's stored-form segments and the dependencies they collected
+# to the installed listener.
+note_emitted_chunk <- function(role, segments, deps, icon) {
+  if (!is.null(emit_sink$fn)) {
+    emit_sink$fn(list(
+      role = role,
+      segments = segments,
+      deps = deps,
+      icon = icon
+    ))
+  }
+  invisible()
+}
+
+emit_chat_message <- function(
+  id,
+  msg,
+  chunk = TRUE,
+  operation = c("append", "replace"),
+  icon = NULL,
+  session
+) {
   if (!is.list(msg)) {
     rlang::abort("`msg` must be a named list with 'role' and 'content' fields")
   }
@@ -1547,9 +1452,11 @@ chat_append_message <- function(
         html_deps = all_block_deps,
         session = session
       )
+      attr(message_payload, "html_deps") <- all_block_deps
+      return(invisible(message_payload))
     }
 
-    invisible(NULL)
+    note_emitted_chunk(msg[["role"]], wire_segments, all_block_deps, icon_str)
     return(invisible(NULL))
   }
 
@@ -1629,8 +1536,16 @@ chat_append_message <- function(
       html_deps = html_deps,
       session = session
     )
+    attr(message_payload, "html_deps") <- html_deps
+    return(invisible(message_payload))
   }
 
+  note_emitted_chunk(
+    msg[["role"]],
+    list(list(content = msg_content, content_type = content_type)),
+    html_deps,
+    icon_str
+  )
   invisible(NULL)
 }
 
@@ -1656,12 +1571,126 @@ restore_history_message <- function(chat_id, message, session) {
     message_payload$attachments <- message$attachments
   }
   action <- list(type = "message", message = message_payload)
+  # A captured message keeps its dependencies on its first string segment.
   send_chat_action(
     chat_id,
     action = action,
-    html_deps = message$htmlDeps,
+    html_deps = segments_html_deps(message$segments),
     session = session
   )
+}
+
+DISPLAY_STREAM_KEY <- ".display-stream"
+
+# Reserve the foreground display stream of chat `id` for one
+# `chat_append_stream()` call, synchronously and before anything is sent.
+#
+# At most one stream owns a chat's display at a time, whether it is a
+# `chat_server()` response or an app's own `chat_append()` /
+# `chat_append_stream()`. A complete append is a one-chunk stream, so this
+# one rule also refuses `chat_append()` while a stream is active. Python's
+# `ChatTranscript._reserve_complete_append()` and `_reserve_stream_start()`
+# implement the same admission. Nothing queues: a refusal is an error.
+#
+# The reservation is a token held in the namespaced session state. Only the
+# holder's `release()` clears it, and only if the token is still the current
+# one, so a late or repeated release can never free a newer stream. A stream
+# whose history ownership is no longer current has already been ended on the
+# display (cancel, new conversation, teardown) and is not a competitor, even
+# while its producer is still suspended; the next stream replaces it.
+#
+# This is separate from `HistoryOwnerV2$bind_stream()`'s receipt, which
+# decides which exchange a response belongs to. Without a `session` there is
+# no state to hold the token, so nothing is serialized.
+reserve_display_stream <- function(id, session, ownership = NULL) {
+  key <- paste0(id, DISPLAY_STREAM_KEY)
+  if (display_stream_active(id, session)) {
+    cli::cli_abort(
+      c(
+        "Cannot append to chat {.val {session$ns(id)}} while a message stream is active.",
+        i = "Wait for the active stream's promise to settle, then try again."
+      ),
+      class = "shinychat_stream_active",
+      call = NULL
+    )
+  }
+
+  token <- new.env(parent = emptyenv())
+  set_session_chat_bookmark_info(
+    session,
+    key,
+    list(token = token, ownership = ownership)
+  )
+  list(
+    release = function() {
+      current <- get_session_chat_bookmark_info(session, key)
+      if (identical(current$token, token)) {
+        set_session_chat_bookmark_info(session, key, NULL)
+      }
+      invisible()
+    }
+  )
+}
+
+# Whether a stream that has not been abandoned holds the chat's display.
+display_stream_active <- function(id, session) {
+  active <- get_session_chat_bookmark_info(
+    session,
+    paste0(id, DISPLAY_STREAM_KEY)
+  )
+  ownership <- active$ownership
+  !is.null(active) && (is.null(ownership) || isTRUE(ownership$current()))
+}
+
+# How a stream that no exchange owns tells its history owner what it
+# displays. A stream bound to an exchange (`ownership`) is that exchange's
+# response and reports through it. Any other stream, an app's own
+# `chat_append()` of a generator or promise, is standalone UI: the owner may
+# associate it with the position it occupies (see
+# `HistoryOwnerV2$begin_ui_stream()`) and capture it once it ends. This is
+# separate from both the ownership receipt and the display reservation. `NULL`
+# when there is nothing to report to.
+ui_stream_starter <- function(id, role, session, ownership) {
+  if (!is.null(ownership)) {
+    return(NULL)
+  }
+  owner <- resolve_history_owner(session, id)
+  if (!inherits(owner, "HistoryOwnerV2")) {
+    return(NULL)
+  }
+  function(start) owner$begin_ui_stream(role, start)
+}
+
+# Close a stream's exchange as failed through its history owner. A save
+# failure is reported to the user, not raised.
+settle_failed_ownership <- function(ownership, error) {
+  ownership$set_open(FALSE)
+  tryCatch(
+    ownership$owner$on_response_error(error, ownership = ownership),
+    error = function(e) notify_error("Could not save conversation", e)
+  )
+}
+
+# A refused admission rejects the caller's promise, like any other
+# `chat_append_stream()` failure, but reports it without writing an error
+# message into the chat: that message would end the active stream's bubble.
+report_refused_append <- function(id, result, session) {
+  # Rethrow as a silent error so the caller can handle the rejection, but it
+  # won't bring down the app.
+  result <- promises::catch(result, function(reason) {
+    class(reason) <- c("shiny.silent.error", class(reason))
+    cnd_signal(reason)
+  })
+  promises::catch(result, function(reason) {
+    rlang::warn(
+      sprintf(
+        "`chat_append_stream(id=\"%s\")` was rejected.",
+        session$ns(id)
+      ),
+      parent = reason
+    )
+  })
+  result
 }
 
 chat_append_stream <- function(
@@ -1669,20 +1698,71 @@ chat_append_stream <- function(
   stream,
   role = "assistant",
   icon = NULL,
-  session = getDefaultReactiveDomain()
+  session = getDefaultReactiveDomain(),
+  ownership = NULL
 ) {
-  # `chat_append_stream_impl()` is a coroutine, so everything ahead of its
-  # first `await` runs eagerly. A stream that fails before it yields anything
-  # therefore throws synchronously rather than rejecting, and would skip the
-  # handling below entirely. `ellmer::Chat$stream_async()` returns a
-  # synchronous generator that performs the request on its first advance, so
-  # this is the shape of every turn a provider rejects outright.
+  # A refusal must not touch the wire, the bookmark or history, so it returns
+  # before any of them is wired up. Admission and the coroutine share one
+  # error boundary: `chat_append_stream_impl()` is a coroutine, so everything
+  # ahead of its first `await` runs eagerly. A stream that fails before it
+  # yields anything therefore throws synchronously rather than rejecting, and
+  # would skip the handling below entirely. `ellmer::Chat$stream_async()`
+  # returns a synchronous generator that performs the request on its first
+  # advance, so this is the shape of every turn a provider rejects outright.
+  reservation <- NULL
   result <- tryCatch(
-    chat_append_stream_impl(id, stream, role, icon, session),
-    error = function(cnd) promises::promise_reject(cnd)
+    {
+      reservation <- reserve_display_stream(id, session, ownership)
+      chat_append_stream_impl(
+        id,
+        stream,
+        role,
+        icon,
+        session,
+        ownership,
+        release = reservation$release,
+        begin_ui = ui_stream_starter(id, role, session, ownership)
+      )
+    },
+    error = function(cnd) {
+      # The coroutine releases its own reservation; this covers a failure
+      # between reserving and entering it.
+      if (!is.null(reservation)) {
+        reservation$release()
+      }
+      promises::promise_reject(cnd)
+    }
   )
-  result <- chat_update_bookmark(id, result, session = session)
-  result <- chat_history_on_response(id, result, session = session)
+  if (is.null(reservation)) {
+    # The caller may already have bound this stream to an exchange. Settle it
+    # as a failed start, or the exchange stays pending and refuses all input.
+    if (!is.null(ownership)) {
+      if (ownership$current()) {
+        settle_failed_ownership(ownership, HIST_V2_ERROR_STREAM_START)
+      }
+      # A refused stream never pulls its producer.
+      ownership$drained()
+    }
+    return(report_refused_append(id, result, session))
+  }
+  if (is.null(ownership)) {
+    result <- chat_update_bookmark(id, result, session = session)
+  }
+  result <- chat_history_on_response(
+    id,
+    result,
+    session = session,
+    ownership = ownership
+  )
+  # Only a stream that fulfilled after running may be captured by a Stop's
+  # final drain; a rejection never certifies the stopped client context.
+  fulfilled <- FALSE
+  if (!is.null(ownership)) {
+    result <- promises::then(result, function(value) {
+      fulfilled <<- TRUE
+      value
+    })
+  }
   # Handle erroneous result...
   result <- promises::catch(result, function(reason) {
     # ...but rethrow the error as a silent error, so the caller can also handle
@@ -1690,16 +1770,49 @@ chat_append_stream <- function(
     class(reason) <- c("shiny.silent.error", class(reason))
     cnd_signal(reason)
   })
+  # The single final-settlement choke point: once the coroutine has settled,
+  # no pull of the producer is outstanding, so a stopped receipt drains. Any
+  # ellmer generator cleanup has already run, so this is where an ordinary
+  # Stop captures its partial turn, before the caller's ExtendedTask resolves
+  # and a pending client replacement is applied. This is not producer
+  # quiescence; detached producer work is out of scope.
+  if (!is.null(ownership)) {
+    result <- promises::finally(result, function() {
+      ownership$drained(final = fulfilled)
+    })
+  }
 
   promises::catch(result, function(reason) {
+    if (!is.null(ownership) && !ownership$current()) {
+      return(invisible())
+    }
+    # Close the display stream without adding error content and clear the
+    # loading state. The failure is reported by notification only (as in
+    # Python), which follows `shiny.sanitize.errors`. This does not remove the
+    # assistant message the stream already opened; see the characterization
+    # test in test-chat_history_v2_errors.R.
     chat_append_message(
       id,
-      list(
-        role = role,
-        content = sanitized_chat_error(reason)
-      ),
+      list(role = role, content = ""),
       chunk = "end",
       operation = "append",
+      session = session
+    )
+    if (!is.null(ownership)) {
+      settle_failed_ownership(
+        ownership,
+        if (ownership$streamed()) {
+          HIST_V2_ERROR_STREAM_TERMINAL
+        } else {
+          HIST_V2_ERROR_STREAM_START
+        }
+      )
+    }
+    send_chat_action(id, list(type = "remove_loading"), session = session)
+    shiny::showNotification(
+      sanitized_error_message(reason),
+      type = "error",
+      duration = NULL,
       session = session
     )
     rlang::warn(
@@ -1728,46 +1841,107 @@ rlang::on_load(
     stream,
     role = "assistant",
     icon = NULL,
-    session = shiny::getDefaultReactiveDomain()
+    session = shiny::getDefaultReactiveDomain(),
+    ownership = NULL,
+    release = function() NULL,
+    begin_ui = NULL
   ) {
+    # The history owner's view of a standalone UI stream, once it has opened.
+    ui <- NULL
     chat_append_ <- function(content, chunk = TRUE, ...) {
-      chat_append_message(
-        id,
-        msg = list(role = role, content = content),
-        operation = "append",
-        chunk = chunk,
-        session = session,
-        ...
+      if (!is.null(ownership) && !ownership$current()) {
+        return(invisible())
+      }
+      delta <- NULL
+      with_emit_sink(
+        function(emitted) delta <<- emitted,
+        chat_append_message(
+          id,
+          msg = list(role = role, content = content),
+          operation = "append",
+          chunk = chunk,
+          session = session,
+          ...
+        )
       )
-    }
-
-    chat_append_("", chunk = "start", icon = icon)
-
-    res <- fastmap::fastqueue(200)
-
-    for (msg in stream) {
-      if (promises::is.promising(msg)) {
-        msg <- await(msg)
+      if (!is.null(delta)) {
+        if (!is.null(ui)) {
+          ui$update(delta)
+        } else if (!is.null(ownership)) {
+          ownership$note_emitted(delta)
+        }
       }
-      if (coro::is_exhausted(msg)) {
-        break
+      invisible(delta)
+    }
+
+    # The display stream ends when its last chunk is sent or the stream is
+    # abandoned, so every exit calls `release()` before it leaves the
+    # coroutine: an error, a stale-ownership return, and the normal end.
+    # (`coro` has no `finally`, and settling through a promise handler would
+    # hold the reservation past a stream that completed synchronously.)
+    # `release()` is token-checked and idempotent.
+    tryCatch(
+      {
+        start <- chat_append_("", chunk = "start", icon = icon)
+        if (!is.null(ownership) && ownership$current()) {
+          ownership$set_open(TRUE)
+        }
+        if (!is.null(begin_ui)) {
+          ui <- begin_ui(start)
+        }
+
+        res <- fastmap::fastqueue(200)
+
+        for (msg in stream) {
+          if (promises::is.promising(msg)) {
+            msg <- await(msg)
+          }
+          if (!is.null(ownership) && !ownership$current()) {
+            release()
+            return(NULL)
+          }
+          if (coro::is_exhausted(msg)) {
+            break
+          }
+          if (!is.null(ownership)) {
+            ownership$note_chunk()
+          }
+          if (!is.null(ui)) {
+            ui$note_chunk()
+          }
+
+          res$add(msg)
+
+          msg <- contents_shinychat_wrapped(msg)
+
+          chat_append_(msg)
+        }
+
+        chat_append_("", chunk = "end")
+        if (!is.null(ownership)) {
+          ownership$set_open(FALSE)
+        }
+        if (!is.null(ui)) {
+          ui$finish("ok")
+        }
+        release()
+
+        res <- res$as_list()
+        if (every(res, is.character)) {
+          paste(unlist(res), collapse = "")
+        } else {
+          res
+        }
+      },
+      error = function(cnd) {
+        # A failed stream still ends its UI association exactly once.
+        if (!is.null(ui)) {
+          ui$finish("error")
+        }
+        release()
+        stop(cnd)
       }
-
-      res$add(msg)
-
-      msg <- contents_shinychat_wrapped(msg)
-
-      chat_append_(msg)
-    }
-
-    chat_append_("", chunk = "end")
-
-    res <- res$as_list()
-    if (every(res, is.character)) {
-      paste(unlist(res), collapse = "")
-    } else {
-      res
-    }
+    )
   })
 )
 
@@ -1822,7 +1996,7 @@ chat_get_greeting <- function(id, session = getDefaultReactiveDomain()) {
 #' library(shinychat)
 #'
 #' # Static greeting set from the server
-#' ui <- page_fillable(chat_ui("chat"))
+#' ui <- page_fillable(chat_ui("chat", history = FALSE))
 #'
 #' server <- function(input, output, session) {
 #'   chat_set_greeting("chat", "## Welcome!\n\nHow can I help you today?")
@@ -1848,7 +2022,7 @@ chat_get_greeting <- function(id, session = getDefaultReactiveDomain()) {
 #'   }
 #' })
 #'
-#' ui <- page_fillable(chat_ui("chat"))
+#' ui <- page_fillable(chat_ui("chat", history = FALSE))
 #'
 #' server <- function(input, output, session) {
 #'   chat_set_greeting("chat", chat_greeting(greeting_generator()))
@@ -1866,7 +2040,7 @@ chat_get_greeting <- function(id, session = getDefaultReactiveDomain()) {
 #' library(shinychat)
 #'
 #' # LLM-generated greeting using greeting_requested
-#' ui <- page_fillable(chat_ui("chat"))
+#' ui <- page_fillable(chat_ui("chat", history = FALSE))
 #'
 #' server <- function(input, output, session) {
 #'   chat_client <- ellmer::chat_openai(model = "gpt-4o")
@@ -1893,7 +2067,7 @@ chat_get_greeting <- function(id, session = getDefaultReactiveDomain()) {
 #'
 #' # Regenerate pattern: chat_clear(greeting = TRUE) triggers greeting_requested
 #' ui <- page_fillable(
-#'   chat_ui("chat"),
+#'   chat_ui("chat", history = FALSE),
 #'   actionButton("regenerate", "New greeting")
 #' )
 #'
@@ -2114,7 +2288,7 @@ rlang::on_load(
 #' library(bslib)
 #'
 #' ui <- page_fillable(
-#'   chat_ui("chat", fill = TRUE),
+#'   chat_ui("chat", fill = TRUE, history = FALSE),
 #'   actionButton("clear", "Clear chat")
 #' )
 #'
@@ -2139,7 +2313,7 @@ rlang::on_load(
 #'
 #' # Regenerate greeting on clear
 #' ui <- page_fillable(
-#'   chat_ui("chat"),
+#'   chat_ui("chat", history = FALSE),
 #'   actionButton("new_chat", "New chat")
 #' )
 #'
@@ -2199,7 +2373,7 @@ chat_clear <- function(
 #' library(shinychat)
 #'
 #' ui <- page_fillable(
-#'   chat_ui("chat"),
+#'   chat_ui("chat", history = FALSE),
 #'   layout_columns(
 #'     fill = FALSE,
 #'     actionButton("update_placeholder", "Update placeholder"),
